@@ -1146,16 +1146,16 @@
           <span class="brand-title-text">STATIC FIRE // TELEMETRY</span>
         </div>
 
-        <!-- Layout Presets: AUTO | 1 | 2 | 2×2 | 3 + RESET SIZE -->
+        <!-- Layout: AUTO | SPLIT | saved layouts 1-3 (appear once saved) + RESET SIZE -->
         <div class="seg-group" title="Tile Panels into Single-Screen Layout">
           <span class="seg-label">LAYOUT</span>
           <button data-layout="auto" class="layout-btn btn">AUTO</button>
-          <button data-layout="1" class="layout-btn btn">1</button>
-          <button data-layout="2" class="layout-btn btn">2</button>
-          <button data-layout="2x2" class="layout-btn btn">2×2</button>
-          <button data-layout="3" class="layout-btn btn">3</button>
           <button data-layout="split" class="layout-btn btn" title="Video on the left half, everything else on the right half">SPLIT</button>
+          <button data-slot="0" class="slot-btn btn hidden" title="Saved layout 1">1</button>
+          <button data-slot="1" class="slot-btn btn hidden" title="Saved layout 2">2</button>
+          <button data-slot="2" class="slot-btn btn hidden" title="Saved layout 3">3</button>
         </div>
+        <button id="btn-layout" class="btn top-action-btn" title="Build a custom layout layer by layer: split into rows or columns, then split those again">LAYOUT</button>
         <button id="btn-reset-size" class="btn top-action-btn" title="Snap All Boxes Back to Equal Single-Screen Grid">RESET SIZE</button>
         <button id="btn-orient" class="btn top-action-btn" title="Viewport shape: Wide or 9:16 phone">SHAPE: WIDE</button>
       </div>
@@ -1364,6 +1364,22 @@
   <!-- ===================================================================== -->
   <!-- PHOTO EXPORT MODAL                                                    -->
   <!-- ===================================================================== -->
+  <div id="modal-layout" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 560px;">
+      <div class="modal-header">
+        <span>LAYOUT BUILDER</span>
+        <button id="btn-close-layout" class="btn hdr-act-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="layout-preview" style="position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--blk-deep);"></div>
+        <div style="font-size: 10px; color: var(--ink-muted);">Split the screen into columns or rows, then split any piece again, as deep as you like. Panels fill the numbered slots in order; drag a panel's title bar to swap two.</div>
+        <div id="layout-tree" style="max-height: 260px; overflow-y: auto;"></div>
+        <div id="layout-slots"></div>
+        <button id="btn-layout-reset" class="btn" style="height: 28px;">RESET TO AUTO GRID</button>
+      </div>
+    </div>
+  </div>
+
   <div id="modal-photo" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
@@ -1506,6 +1522,8 @@
       lightTheme: false,
       layout: 'auto',         // 'auto' | '1' | '2' | '2x2' | '3' | 'split' | null (custom resized)
       lastPreset: 'auto',     // remembered for RESET SIZE button
+      savedLayouts: [null, null, null],   // up to three saved custom layouts (copies of layoutTree)
+      layoutTree: null,       // custom nested layout: {} (panel) | { type: 'cols'|'rows', children: [...] }
       viewportShape: 'wide',   // 'wide' | 'tall' (9:16)
       panelOrder: [],   // remembered panel order (keys) so swaps survive re-tiling
 
@@ -3637,6 +3655,199 @@
       }
     }
 
+    /* ---- Custom nested layout: each node is a panel slot or an equal split into rows / columns ---- */
+    function layoutLeaves(node, rect, out) {
+      if (!node.children) { out.push(rect); return out; }
+      const n = node.children.length;
+      node.children.forEach((c, i) => {
+        layoutLeaves(c, node.type === 'cols'
+          ? { x: rect.x + rect.w * i / n, y: rect.y, w: rect.w / n, h: rect.h }
+          : { x: rect.x, y: rect.y + rect.h * i / n, w: rect.w, h: rect.h / n }, out);
+      });
+      return out;
+    }
+
+    // Panels fill the slots in order (left-to-right / top-to-bottom). Extra panels stack inside the last slot.
+    function applyTreeLayout(items) {
+      const leaves = layoutLeaves(state.layoutTree, { x: 0, y: 0, w: 1, h: 1 }, []);
+      const k = Math.min(items.length, leaves.length - (items.length > leaves.length ? 1 : 0));
+      for (let i = 0; i < k; i++) items[i].rect = { ...leaves[i] };
+      if (items.length > leaves.length) {
+        const last = leaves[leaves.length - 1];
+        const extra = items.slice(leaves.length - 1);
+        extra.forEach((it, j) => {
+          it.rect = { x: last.x, y: last.y + last.h * j / extra.length, w: last.w, h: last.h / extra.length };
+        });
+      }
+    }
+
+    function validateLayoutTree(node, depth = 0) {
+      if (node && (node.type === 'cols' || node.type === 'rows') && Array.isArray(node.children)
+        && node.children.length >= 2 && node.children.length <= 8 && depth < 6) {
+        return { type: node.type, children: node.children.map((c) => validateLayoutTree(c, depth + 1)) };
+      }
+      return {};
+    }
+
+    /* ---- Saved layouts (slots 1-3): remembered in this browser and inside session JSON ---- */
+    function persistLayouts() {
+      try { localStorage.setItem('sfpp_saved_layouts', JSON.stringify(state.savedLayouts)); } catch (_) {}
+    }
+
+    function adoptSavedLayouts(arr) {
+      state.savedLayouts = [0, 1, 2].map((i) => (arr && arr[i] && arr[i].children ? validateLayoutTree(arr[i]) : null));
+    }
+
+    function loadStoredLayouts() {
+      try {
+        const a = JSON.parse(localStorage.getItem('sfpp_saved_layouts') || 'null');
+        if (Array.isArray(a)) adoptSavedLayouts(a);
+      } catch (_) {}
+    }
+
+    function saveLayoutSlot(i) {
+      if (state.lastPreset !== 'tree' || !state.layoutTree || !state.layoutTree.children) {
+        showToast('BUILD A LAYOUT FIRST (LAYOUT > SPLIT THE SCREEN)');
+        return;
+      }
+      state.savedLayouts[i] = JSON.parse(JSON.stringify(state.layoutTree));
+      persistLayouts();
+      refreshSlotButtons();
+      showToast(`LAYOUT SAVED AS ${i + 1}`);
+    }
+
+    function loadLayoutSlot(i) {
+      const sl = state.savedLayouts[i];
+      if (!sl) return;
+      state.layoutTree = JSON.parse(JSON.stringify(sl));
+      applyLayoutGrid('tree', true);
+    }
+
+    function refreshSlotButtons() {
+      document.querySelectorAll('.slot-btn').forEach((b) => {
+        const sl = state.savedLayouts[parseInt(b.dataset.slot, 10)];
+        b.classList.toggle('hidden', !sl);
+        b.classList.toggle('active', !!sl && state.layout === 'tree' && JSON.stringify(sl) === JSON.stringify(state.layoutTree));
+      });
+      const host = document.getElementById('layout-slots');
+      if (!host) return;
+      host.innerHTML = '';
+      [0, 1, 2].forEach((i) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display: flex; gap: 4px; align-items: center; margin-bottom: 4px;';
+        const lbl = document.createElement('span');
+        lbl.className = 'drawer-label';
+        lbl.style.cssText = 'flex: 1;';
+        lbl.textContent = `SAVED LAYOUT ${i + 1} · ${state.savedLayouts[i] ? 'IN USE' : 'EMPTY'}`;
+        row.appendChild(lbl);
+        const mk = (txt, fn) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn drawer-btn';
+          b.style.padding = '0 8px';
+          b.textContent = txt;
+          b.addEventListener('click', fn);
+          return b;
+        };
+        row.appendChild(mk('SAVE CURRENT HERE', () => saveLayoutSlot(i)));
+        if (state.savedLayouts[i]) {
+          row.appendChild(mk('CLEAR', () => { state.savedLayouts[i] = null; persistLayouts(); refreshSlotButtons(); }));
+        }
+        host.appendChild(row);
+      });
+    }
+
+    function bindLayoutBuilder() {
+      const modal = document.getElementById('modal-layout');
+      const host = document.getElementById('layout-tree');
+      const prev = document.getElementById('layout-preview');
+      const nodeAt = (path) => path.reduce((n, i) => n.children[i], state.layoutTree);
+      const commit = () => {
+        applyLayoutGrid('tree', true);
+        renderEditor();
+      };
+      const mkBtn = (txt, fn, title) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn drawer-btn';
+        b.style.padding = '0 8px';
+        b.textContent = txt;
+        if (title) b.title = title;
+        b.addEventListener('click', fn);
+        return b;
+      };
+      const mkNum = (val, fn) => {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = '2';
+        inp.max = '8';
+        inp.value = String(val);
+        inp.className = 'flat-input';
+        inp.style.cssText = 'width: 44px; text-align: center;';
+        inp.addEventListener('change', () => fn(Math.max(2, Math.min(8, parseInt(inp.value, 10) || 2))));
+        return inp;
+      };
+
+      function renderEditor() {
+        host.innerHTML = '';
+        const walk = (node, path, depth) => {
+          const row = document.createElement('div');
+          row.style.cssText = `display: flex; gap: 4px; align-items: center; padding-left: ${depth * 16}px; margin-bottom: 4px; min-height: 24px;`;
+          const tag = document.createElement('span');
+          tag.className = 'drawer-label';
+          tag.style.minWidth = '70px';
+          row.appendChild(tag);
+          if (!node.children) {
+            tag.textContent = depth === 0 ? 'WHOLE SCREEN' : 'PANEL';
+            const inp = mkNum(2, () => {});
+            row.appendChild(document.createTextNode('SPLIT INTO'));
+            row.appendChild(inp);
+            const split = (type) => {
+              const n = Math.max(2, Math.min(8, parseInt(inp.value, 10) || 2));
+              node.type = type;
+              node.children = Array.from({ length: n }, () => ({}));
+              commit();
+            };
+            row.appendChild(mkBtn('COLUMNS', () => split('cols'), 'Side-by-side'));
+            row.appendChild(mkBtn('ROWS', () => split('rows'), 'Stacked'));
+          } else {
+            tag.textContent = node.type === 'cols' ? 'COLUMNS' : 'ROWS';
+            row.appendChild(mkNum(node.children.length, (n) => {
+              while (node.children.length < n) node.children.push({});
+              while (node.children.length > n) node.children.pop();
+              commit();
+            }));
+            row.appendChild(mkBtn(node.type === 'cols' ? '→ ROWS' : '→ COLUMNS', () => { node.type = node.type === 'cols' ? 'rows' : 'cols'; commit(); }));
+            row.appendChild(mkBtn('MERGE', () => { delete node.children; delete node.type; commit(); }, 'Collapse back into one panel'));
+          }
+          host.appendChild(row);
+          if (node.children) node.children.forEach((c, i) => walk(c, path.concat(i), depth + 1));
+        };
+        walk(state.layoutTree, [], 0);
+
+        // Live preview: numbers show the order panels fill the slots
+        prev.innerHTML = '';
+        layoutLeaves(state.layoutTree, { x: 0, y: 0, w: 1, h: 1 }, []).forEach((r, i) => {
+          const c = document.createElement('div');
+          c.style.cssText = `position: absolute; left: calc(${r.x * 100}% + 1px); top: calc(${r.y * 100}% + 1px); width: calc(${r.w * 100}% - 2px); height: calc(${r.h * 100}% - 2px); background: var(--blk-3); display: flex; align-items: center; justify-content: center; font-weight: 800;`;
+          c.textContent = String(i + 1);
+          prev.appendChild(c);
+        });
+      }
+
+      document.getElementById('btn-layout').addEventListener('click', () => {
+        if (!state.layoutTree) state.layoutTree = {};
+        renderEditor();
+        modal.classList.remove('hidden');
+      });
+      document.getElementById('btn-close-layout').addEventListener('click', () => modal.classList.add('hidden'));
+      document.getElementById('btn-layout-reset').addEventListener('click', () => {
+        state.layoutTree = {};
+        applyLayoutGrid('auto', true);
+        renderEditor();
+      });
+    }
+
     function applyLayoutGrid(preset, rerender = true) {
       state.layout = preset;
       state.lastPreset = preset;
@@ -3647,7 +3858,9 @@
         return;
       }
 
-      if (preset === '1') {
+      if (preset === 'tree' && state.layoutTree) {
+        applyTreeLayout(items);
+      } else if (preset === '1') {
         if (n === 1) {
           items[0].rect = { x: 0, y: 0, w: 1, h: 1 };
         } else if (n === 2 && items[0].type === 'video') {
@@ -5295,6 +5508,7 @@
       document.querySelectorAll('.layout-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.layout === state.layout);
       });
+      refreshSlotButtons();
     }
 
     function updateTimelineUI() {
@@ -6791,6 +7005,8 @@
           viewportShape: state.viewportShape,
           layout: state.layout,
           lastPreset: state.lastPreset,
+          layoutTree: state.layoutTree || null,
+          savedLayouts: state.savedLayouts,
           panelOrder: state.panelOrder.slice(),
           showHiddenChannels: state.showHiddenChannels,
         },
@@ -7003,6 +7219,8 @@
       state.viewportShape = ui.viewportShape === 'tall' ? 'tall' : 'wide';
       state.layout = ('layout' in ui) ? ui.layout : 'auto';
       state.lastPreset = ui.lastPreset || 'auto';
+      state.layoutTree = ui.layoutTree ? validateLayoutTree(ui.layoutTree) : null;
+      if (Array.isArray(ui.savedLayouts)) { adoptSavedLayouts(ui.savedLayouts); persistLayouts(); }
       state.panelOrder = Array.isArray(ui.panelOrder) ? ui.panelOrder.filter((k) => typeof k === 'string') : [];
       state.showHiddenChannels = !!ui.showHiddenChannels;
       if (!obj.ui) needsTile = true;
@@ -7109,6 +7327,7 @@
     }
 
     function initApp() {
+      loadStoredLayouts();
       loadDemoData();
       updateTopBarUI();
       renderSidebar();
@@ -7130,6 +7349,10 @@
         b.addEventListener('click', () => {
           applyLayoutGrid(b.dataset.layout, true);
         });
+      });
+
+      document.querySelectorAll('.slot-btn').forEach((b) => {
+        b.addEventListener('click', () => loadLayoutSlot(parseInt(b.dataset.slot, 10)));
       });
 
       document.getElementById('btn-reset-size').addEventListener('click', () => {
@@ -7314,6 +7537,7 @@
       });
 
       // Photo Export Modal
+      bindLayoutBuilder();
       document.getElementById('btn-photo').addEventListener('click', openPhotoModal);
       document.getElementById('btn-close-photo').addEventListener('click', () => {
         document.getElementById('modal-photo').classList.add('hidden');
