@@ -818,6 +818,21 @@
       text-transform: uppercase;
       flex-shrink: 0;
     }
+    .box-lbl-legend {
+      display: flex;
+      align-items: center;
+      gap: 0.9em;
+      flex: 1 1 0;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .box-lbl-legend .lg-item { display: inline-flex; align-items: center; gap: 0.4em; flex-shrink: 0; }
+    .box-lbl-legend .lg-sw { width: 0.75em; height: 0.75em; display: inline-block; flex-shrink: 0; }
+    .box-lbl-legend .lg-ax { color: var(--ink-muted); }
     .box-lbl-val {
       font-size: 12px;
       font-weight: 800;
@@ -3813,10 +3828,45 @@
         entry.el.style.top = `${pxRect.y}px`;
         entry.el.style.width = `${pxRect.w}px`;
         entry.el.style.height = `${pxRect.h}px`;
+        updateBoxHeaderContent(entry, it);   // re-fit the legend now that the box has its real width
       });
     }
 
+    // Legend entries for a graph with overlaid channels (empty when the graph shows a single channel)
+    function getLegendEntries(ch) {
+      const guests = state.channels.filter((g) => g.mergedInto === ch.id && g.visible && getSource(g.sourceId));
+      if (!guests.length) return [];
+      const all = [ch, ...guests];
+      const hasR = all.some((c) => c.axis === 'R');
+      return all.map((c, i) => ({
+        name: c.name,
+        side: hasR ? (c.axis === 'R' ? 'R' : 'L') : '',
+        color: c.color || (i === 0 ? null : TRACE_COLORS[(i - 1) % TRACE_COLORS.length]),
+      }));
+    }
+
+    function updateLegendEl(entry, it) {
+      const el = entry.legendEl;
+      if (!el) return;
+      const list = (it.type === 'channel' && it.mode !== 'NUM') ? getLegendEntries(it.ch) : [];
+      if (!list.length) {
+        if (!el.classList.contains('hidden')) { el.classList.add('hidden'); el.innerHTML = ''; }
+        entry.legendSig = null;
+        return;
+      }
+      const sig = JSON.stringify(list) + '|' + entry.el.clientWidth;
+      if (sig === entry.legendSig) return;
+      entry.legendSig = sig;
+      el.classList.remove('hidden');
+      el.innerHTML = list.map((e) => `<span class="lg-item"><span class="lg-sw" style="background: ${e.color || 'var(--ink)'};"></span>${escHtml(e.name)}${e.side ? ` <span class="lg-ax">${e.side}</span>` : ''}</span>`).join('');
+      // If it is too crowded for the title bar, shrink the font until it fits
+      let fs = 11;
+      el.style.fontSize = `${fs}px`;
+      while (el.scrollWidth > el.clientWidth + 1 && fs > 6) { fs -= 0.5; el.style.fontSize = `${fs}px`; }
+    }
+
     function updateBoxHeaderContent(entry, it) {
+      updateLegendEl(entry, it);
       const sampleT = state.hoverTime !== null ? state.hoverTime : state.playhead;
       if (it.type === 'perf') {
         entry.titleEl.textContent = 'PERFORMANCE';
@@ -3863,6 +3913,7 @@
             <span class="box-lbl-unit"></span>
             <span class="box-lbl-ftag hidden"></span>
           </div>
+          <div class="box-lbl-legend hidden"></div>
           <div class="box-lbl-val"></div>
         </div>
         <div class="box-body">
@@ -3882,6 +3933,7 @@
       const unitEl = el.querySelector('.box-lbl-unit');
       const ftagEl = el.querySelector('.box-lbl-ftag');
       const valEl = el.querySelector('.box-lbl-val');
+      const legendEl = el.querySelector('.box-lbl-legend');
       const canvas = el.querySelector('.box-canvas');
       bindPanelSwapDrag(el, el.querySelector('.box-label-strip'));
 
@@ -3893,7 +3945,7 @@
       // Attach Chart Hover Crosshair, Drag-to-Zoom & Double-Click Reset
       bindChartCanvasInteraction(it, canvas);
 
-      return { el, titleEl, unitEl, ftagEl, valEl, canvas, plotGeo: null };
+      return { el, titleEl, unitEl, ftagEl, valEl, legendEl, canvas, plotGeo: null };
     }
 
     // Draggable Edge & Corner Window Resizing with Smart Shared-Edge Coupling & 6px Snapping
@@ -4788,20 +4840,6 @@
       guests.forEach((g, gi) => {
         strokeTrace(getSource(g.sourceId), g.processed, g.lineStyle, Math.max(1, (g.lineWidth || 2) * 0.85 * scale), g.color || TRACE_COLORS[gi % TRACE_COLORS.length], valToYFor(g));
       });
-      if (guests.length) {
-        ctx.font = `700 ${Math.round(9 * scale)}px ${MONO_FONT}`;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const lx = plotX + Math.round(6 * scale);
-        let ly = plotY + Math.round(9 * scale);
-        [ch, ...guests].forEach((c, ci) => {
-          ctx.fillStyle = c.color || (ci === 0 ? C.ink : TRACE_COLORS[(ci - 1) % TRACE_COLORS.length]);
-          ctx.fillRect(lx, ly - 4 * scale, 8 * scale, 8 * scale);
-          ctx.fillStyle = C.ink;
-          ctx.fillText(c.name + (c.unit ? ` [${c.unit}]` : '') + (hasRight ? (axisOf(c) === 'R' ? '  R' : '  L') : ''), lx + 12 * scale, ly);
-          ly += 12 * scale;
-        });
-      }
 
       // Drag-to-Zoom Band on active chart
       if (isLive && state.chartZoom.active && state.chartZoom.boxKey === boxKey && Math.abs(state.chartZoom.currX - state.chartZoom.startX) > 4) {
@@ -5019,6 +5057,33 @@
           ctx.fillStyle = C.muted;
           ctx.fillText(u, cx, cy);
           cx += ctx.measureText(u).width + 6 * scale;
+        }
+        if (!isVid && !isPerf && it.mode !== 'NUM') {
+          const lg = getLegendEntries(it.ch);
+          if (lg.length) {
+            const avail = Math.max(10, wx + ww - valW - 18 * scale - cx);
+            let px = 11 * scale;
+            const widthAt = (f) => {
+              ctx.font = `700 ${f}px ${MONO_FONT}`;
+              return lg.reduce((a, e) => a + f * 0.75 + f * 0.4 + ctx.measureText(e.name + (e.side ? ' ' + e.side : '')).width + f * 0.9, 0);
+            };
+            while (widthAt(px) > avail && px > 6 * scale) px -= 0.5 * scale;
+            ctx.font = `700 ${px}px ${MONO_FONT}`;
+            lg.forEach((e) => {
+              ctx.fillStyle = e.color || C.ink;
+              ctx.fillRect(cx, cy - px * 0.375, px * 0.75, px * 0.75);
+              cx += px * 1.15;
+              ctx.fillStyle = C.ink;
+              ctx.fillText(e.name, cx, cy);
+              cx += ctx.measureText(e.name).width;
+              if (e.side) {
+                ctx.fillStyle = C.muted;
+                ctx.fillText(' ' + e.side, cx, cy);
+                cx += ctx.measureText(' ' + e.side).width;
+              }
+              cx += px * 0.9;
+            });
+          }
         }
         ctx.restore();
 
