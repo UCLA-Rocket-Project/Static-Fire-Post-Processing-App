@@ -1908,6 +1908,8 @@
       };
     }
 
+    const TRACE_COLORS = ['#ff8a16', '#2088ff', '#ff1616', '#f31ab8', '#29d013', '#ebe72b'];
+
     function makeChannel(sourceId, colIdx, rawName, name, unit, rawValues, viewMode = 'GRAPH', lineStyle = 'SOLID', lineWidth = 2, visible = true, filterTarget = 'NONE') {
       return {
         id: uid('ch'),
@@ -1923,6 +1925,8 @@
         customFilter: createDefaultFilterSpec(),
         yMinOverride: null,
         yMaxOverride: null,
+        color: null,        // null = default ink; otherwise '#rrggbb'
+        mergedInto: null,   // id of the host channel whose graph this channel is drawn on
         visible,
         rect: { x: 0, y: 0, w: 0.5, h: 0.5 },
         rectNum: { x: 0, y: 0, w: 0.5, h: 0.5 },   // used only when viewMode === 'BOTH' (separate number panel)
@@ -3518,7 +3522,9 @@
         items.push({ key: 'video', type: 'video', rect: state.video.rect });
       }
       for (const ch of state.channels) {
-        if (ch.visible) items.push(...channelItems(ch));
+        if (!ch.visible) continue;
+        const merged = ch.mergedInto && state.channels.some((h) => h.id === ch.mergedInto);
+        items.push(...(merged ? channelItems(ch).filter((i) => i.mode === 'NUM') : channelItems(ch)));
       }
       if (state.perf.visible) {
         items.push({ key: 'perf', type: 'perf', rect: state.perf.rect });
@@ -4455,8 +4461,52 @@
         const ch = state.channels.find((c) => c.calcKey === r.key);
         let v = (!need.length && ch) ? getChannelVal(ch, t) : null;
         if (v !== null && !Number.isFinite(v)) v = null;
-        return { label: r.label, value: v, unit: ch ? ch.unit : calcOutUnit(r.key) };
+        return { label: r.label, value: v, unit: ch ? ch.unit : calcOutUnit(r.key), ch };
       });
+    }
+
+    // Bare shape-only line (no axes, no gridlines) of a channel over the active window
+    function drawSparkline(ctx, ch, x, y, w, h, color, scale, cfg) {
+      const src = getSource(ch.sourceId);
+      if (!src || !ch.processed || !src.rawTimes.length) return;
+      const times = src.rawTimes, vals = ch.processed, n = Math.min(times.length, vals.length);
+      if (n < 2) return;
+      let i0 = 0, i1 = n - 1;
+      if (Number.isFinite(cfg.winStart) && Number.isFinite(cfg.winEnd)) {
+        i0 = Math.max(0, binarySearch(times, cfg.winStart - src.offset));
+        i1 = Math.min(n - 1, binarySearch(times, cfg.winEnd - src.offset) + 1);
+      }
+      const count = i1 - i0 + 1;
+      if (count < 2) return;
+      const cols = Math.max(2, Math.floor(w));
+      const step = Math.max(1, count / cols);
+      const pts = [];
+      let mn = Infinity, mx = -Infinity;
+      for (let k = 0; k < cols; k++) {
+        const a = Math.floor(i0 + k * step);
+        if (a > i1) break;
+        const b = Math.min(i1, Math.max(a, Math.floor(i0 + (k + 1) * step) - 1));
+        let sum = 0, c = 0;
+        for (let j = a; j <= b; j++) { const v = vals[j]; if (Number.isFinite(v)) { sum += v; c++; } }
+        if (!c) continue;
+        const v = sum / c;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        pts.push([x + (k / (cols - 1)) * w, v]);
+      }
+      if (pts.length < 2) return;
+      const span = mx - mn;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1, 1.3 * scale);
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      pts.forEach(([px, v], i) => {
+        const py = span < 1e-12 ? y + h / 2 : y + h - ((v - mn) / span) * h;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
     }
 
     function drawPerformanceBody(ctx, x, y, w, h, C, scale, cfg) {
@@ -4504,6 +4554,13 @@
         ctx.font = `800 ${Math.round(lblPx)}px ${MONO_FONT}`;
         ctx.fillText(r.label, x + pad, cy);
 
+        if (r.ch) {
+          const sx1 = xVal - valW - gap;
+          const sw = Math.min(sx1 - (x + pad + lblW + gap), 180 * scale);
+          const sh = Math.min(rowH * 0.62, 40 * scale);
+          if (sw >= 20 * scale && sh >= 6) drawSparkline(ctx, r.ch, sx1 - sw, cy - sh / 2, sw, sh, C.ink, scale, cfg);
+        }
+
         ctx.textAlign = 'right';
         ctx.fillStyle = r.value === null ? C.muted : C.ink;
         ctx.font = `700 ${Math.round(valPx)}px ${MONO_FONT}`;
@@ -4540,6 +4597,13 @@
       const st = getWindowStats(ch, winStart, winEnd);
       let mn = ch.yMinOverride !== null ? ch.yMinOverride : (st.min !== null ? st.min : ch.min);
       let mx = ch.yMaxOverride !== null ? ch.yMaxOverride : (st.max !== null ? st.max : ch.max);
+      const guests = state.channels.filter((g) => g.mergedInto === ch.id && g.visible && getSource(g.sourceId));
+      for (const g of guests) {
+        const gs = getWindowStats(g, winStart, winEnd);
+        const gMin = gs.min !== null ? gs.min : g.min, gMax = gs.max !== null ? gs.max : g.max;
+        if (ch.yMinOverride === null && Number.isFinite(gMin)) mn = Math.min(mn, gMin);
+        if (ch.yMaxOverride === null && Number.isFinite(gMax)) mx = Math.max(mx, gMax);
+      }
       if (!Number.isFinite(mn) || !Number.isFinite(mx)) { mn = 0; mx = 1; }
       if (Math.abs(mx - mn) < 1e-6) { mn -= 1; mx += 1; }
       if (ch.yMinOverride === null && ch.yMaxOverride === null) {
@@ -4683,7 +4747,24 @@
         }
         // Primary filtered/raw trace
         const lw = Math.max(1, (ch.lineWidth || 2) * 0.85 * scale);
-        strokeTrace(src, ch.processed, ch.lineStyle, lw, C.ink);
+        strokeTrace(src, ch.processed, ch.lineStyle, lw, ch.color || C.ink);
+      }
+      guests.forEach((g, gi) => {
+        strokeTrace(getSource(g.sourceId), g.processed, g.lineStyle, Math.max(1, (g.lineWidth || 2) * 0.85 * scale), g.color || TRACE_COLORS[gi % TRACE_COLORS.length]);
+      });
+      if (guests.length) {
+        ctx.font = `700 ${Math.round(9 * scale)}px ${MONO_FONT}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const lx = plotX + Math.round(6 * scale);
+        let ly = plotY + Math.round(9 * scale);
+        [ch, ...guests].forEach((c, ci) => {
+          ctx.fillStyle = c.color || (ci === 0 ? C.ink : TRACE_COLORS[(ci - 1) % TRACE_COLORS.length]);
+          ctx.fillRect(lx, ly - 4 * scale, 8 * scale, 8 * scale);
+          ctx.fillStyle = C.ink;
+          ctx.fillText(c.name + (c.unit ? ` [${c.unit}]` : ''), lx + 12 * scale, ly);
+          ly += 12 * scale;
+        });
       }
 
       // Drag-to-Zoom Band on active chart
@@ -4710,12 +4791,12 @@
         ctx.stroke();
         ctx.restore();
 
-        const hv = getChannelVal(ch, hoverTime);
-        if (hv !== null) {
-          const py = valToY(hv);
-          ctx.fillStyle = C.ink;
-          ctx.fillRect(hx - 3, py - 3, 6, 6);
-        }
+        [ch, ...guests].forEach((c, ci) => {
+          const hv = getChannelVal(c, hoverTime);
+          if (hv === null) return;
+          ctx.fillStyle = c.color || (ci === 0 ? C.ink : TRACE_COLORS[(ci - 1) % TRACE_COLORS.length]);
+          ctx.fillRect(hx - 3, valToY(hv) - 3, 6, 6);
+        });
       }
 
       // Crisp Vertical Playhead + Highlighted Square Marker
@@ -5366,6 +5447,25 @@
             `<option value="CUSTOM"${ch.filterTarget === 'CUSTOM' ? ' selected' : ''}>CUSTOM (INDIVIDUAL)</option>`,
           ].join('');
 
+          const isHost = state.channels.some((g) => g.mergedInto === ch.id);
+          const hostOpts = state.channels.filter((c) => c.id !== ch.id && !c.mergedInto && c.viewMode !== 'NUM');
+          const mergeHtml = isHost
+            ? `<div class="drawer-meta-line">OTHER CHANNELS ARE OVERLAID ON THIS GRAPH</div>`
+            : `<div class="drawer-row">
+                <span class="drawer-label" style="width: 48px;">GRAPH</span>
+                <select class="flat-select drawer-input" data-field="merge-sel" style="flex: 1;">
+                  <option value="">OWN GRAPH</option>
+                  ${hostOpts.map((c) => `<option value="${escHtml(c.id)}"${ch.mergedInto === c.id ? ' selected' : ''}>OVERLAY ON: ${escHtml(c.name)}</option>`).join('')}
+                </select>
+              </div>`;
+          const colorHtml = `<div class="drawer-row">
+              <span class="drawer-label" style="width: 48px;">COLOR</span>
+              <div style="flex: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px;">
+                ${TRACE_COLORS.map((c) => `<button type="button" data-color="${c}" class="btn drawer-btn" style="background: ${c}; color: #000; padding: 0;">${(ch.color || '').toLowerCase() === c ? '✓' : '&nbsp;'}</button>`).join('')}
+                <input type="color" data-field="color-custom" title="Custom color" value="${/^#[0-9a-f]{6}$/i.test(ch.color || '') ? ch.color : '#ffffff'}" style="width: 100%; min-height: 22px; background: var(--blk-deep); cursor: pointer; padding: 0;" />
+              </div>
+              <button type="button" data-color-auto class="btn drawer-btn" style="padding: 0 7px;">AUTO</button>
+            </div>`;
           drawer.innerHTML = `
             <div class="drawer-meta-line" title="${escHtml((src?.name || '') + ' · ' + ch.rawName)}">
               ${escHtml(src ? src.name : 'SOURCE')} · ${escHtml(ch.rawName)}
@@ -5402,6 +5502,9 @@
                 `).join('')}
               </div>
             </div>
+
+            ${colorHtml}
+            ${mergeHtml}
 
             <div class="drawer-row">
               <span class="drawer-label" style="width: 48px;">FILTER</span>
@@ -5479,6 +5582,35 @@
               renderChannelsSection();
               renderLiveViewport();
             });
+          });
+
+          drawer.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
+            ch.color = b.dataset.color;
+            renderChannelsSection();
+            renderAllCanvases();
+          }));
+          const cc = drawer.querySelector('[data-field="color-custom"]');
+          cc.addEventListener('input', () => { ch.color = cc.value; renderLiveViewport(); });
+          cc.addEventListener('change', () => { renderChannelsSection(); renderAllCanvases(); });
+          drawer.querySelector('[data-color-auto]').addEventListener('click', () => {
+            ch.color = null;
+            renderChannelsSection();
+            renderAllCanvases();
+          });
+          const mergeSel = drawer.querySelector('[data-field="merge-sel"]');
+          if (mergeSel) mergeSel.addEventListener('change', () => {
+            ch.mergedInto = mergeSel.value || null;
+            if (ch.mergedInto) {
+              ch.visible = true;
+              if (!ch.color) {
+                const used = new Set(state.channels.filter((c) => c.id === ch.mergedInto || c.mergedInto === ch.mergedInto).map((c) => (c.color || '').toLowerCase()));
+                ch.color = TRACE_COLORS.find((c) => !used.has(c)) || TRACE_COLORS[0];
+              }
+            }
+            applyLayoutGrid(state.lastPreset || 'auto', false);
+            renderChannelsSection();
+            syncBoxesDOM();
+            renderAllCanvases();
           });
 
           drawer.querySelector('[data-field="filter-sel"]').addEventListener('change', (e) => {
@@ -6588,6 +6720,8 @@
           customFilter: { ...c.customFilter },
           yMinOverride: c.yMinOverride,
           yMaxOverride: c.yMaxOverride,
+          color: c.color || null,
+          mergedInto: c.mergedInto || null,
           visible: c.visible,
           listHidden: !!c.listHidden,
           rect: rectOf(c.rect),
@@ -6713,6 +6847,8 @@
         ch.yMinOverride = Number.isFinite(sc.yMinOverride) ? sc.yMinOverride : null;
         ch.yMaxOverride = Number.isFinite(sc.yMaxOverride) ? sc.yMaxOverride : null;
         ch.listHidden = !!sc.listHidden;
+        ch.color = (typeof sc.color === 'string' && /^#[0-9a-f]{6}$/i.test(sc.color)) ? sc.color : null;
+        ch.mergedInto = typeof sc.mergedInto === 'string' ? sc.mergedInto : null;
         const r1 = okRect(sc.rect), r2 = okRect(sc.rectNum);
         if (r1) ch.rect = r1; else if (ch.visible) needsTile = true;
         if (r2) ch.rectNum = r2; else if (ch.visible && ch.viewMode === 'BOTH') needsTile = true;
