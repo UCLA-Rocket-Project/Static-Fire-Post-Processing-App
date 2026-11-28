@@ -6,7 +6,7 @@
   <title>STATIC FIRE // Telemetry Studio</title>
   <style>
     /* =========================================================================
-     * DESIGN SYSTEM
+     * STRICT BRUTALIST MONOCHROME DESIGN SYSTEM
      * - Zero external dependencies
      * - Zero CSS borders, zero outlines, zero box-shadows, zero border-radius
      * - All visual separation achieved exclusively via 4px gaps exposing #000000
@@ -1926,6 +1926,7 @@
         yMinOverride: null,
         yMaxOverride: null,
         color: null,        // null = default ink; otherwise '#rrggbb'
+        axis: 'L',          // 'L' | 'R' : which Y axis this trace uses on its graph
         mergedInto: null,   // id of the host channel whose graph this channel is drawn on
         visible,
         rect: { x: 0, y: 0, w: 0.5, h: 0.5 },
@@ -4570,14 +4571,14 @@
         ctx.fillText(r.label, x + pad, cy);
 
         if (r.ch) {
-          // Fixed slot: centered between the label column and a reserved value column, so it never shifts as numbers change
+          // Fixed slot: right-aligned against a reserved value column, so it never shifts as numbers change
           const slotL = x + pad + lblW + gap;
           const slotR = xVal - valSlot - gap;
           const room = slotR - slotL;
           let sh = Math.min(rowH * 0.5, 26 * scale);
           let sw = sh * 4;                       // 1:4 height : width
           if (sw > room) { sw = room; sh = sw / 4; }
-          if (sw >= 24 * scale && sh >= 5) drawSparkline(ctx, r.ch, Math.round(slotL + (room - sw) / 2), cy - sh / 2, Math.round(sw), sh, C.ink, scale, cfg, t);
+          if (sw >= 24 * scale && sh >= 5) drawSparkline(ctx, r.ch, Math.round(slotR - sw), cy - sh / 2, Math.round(sw), sh, C.ink, scale, cfg, t);
         }
 
         ctx.textAlign = 'right';
@@ -4601,7 +4602,11 @@
       ctx.fillRect(x, y, w, h);
 
       const padL = Math.round(50 * scale);
-      const padR = Math.round(12 * scale);
+      const guests = state.channels.filter((g) => g.mergedInto === ch.id && g.visible && getSource(g.sourceId));
+      const allTr = [ch, ...guests];
+      const axisOf = (c) => (c.axis === 'R' ? 'R' : 'L');
+      const hasRight = allTr.some((c) => axisOf(c) === 'R');
+      const padR = Math.round((hasRight ? 50 : 12) * scale);
       const padT = Math.round(8 * scale);
       const padB = Math.round(22 * scale);
 
@@ -4613,40 +4618,52 @@
       const tSpan = Math.max(0.001, winEnd - winStart);
       const tToX = (t) => plotX + ((t - winStart) / tSpan) * plotW;
 
-      const st = getWindowStats(ch, winStart, winEnd);
-      let mn = ch.yMinOverride !== null ? ch.yMinOverride : (st.min !== null ? st.min : ch.min);
-      let mx = ch.yMaxOverride !== null ? ch.yMaxOverride : (st.max !== null ? st.max : ch.max);
-      const guests = state.channels.filter((g) => g.mergedInto === ch.id && g.visible && getSource(g.sourceId));
-      for (const g of guests) {
-        const gs = getWindowStats(g, winStart, winEnd);
-        const gMin = gs.min !== null ? gs.min : g.min, gMax = gs.max !== null ? gs.max : g.max;
-        if (ch.yMinOverride === null && Number.isFinite(gMin)) mn = Math.min(mn, gMin);
-        if (ch.yMaxOverride === null && Number.isFinite(gMax)) mx = Math.max(mx, gMax);
-      }
-      if (!Number.isFinite(mn) || !Number.isFinite(mx)) { mn = 0; mx = 1; }
-      if (Math.abs(mx - mn) < 1e-6) { mn -= 1; mx += 1; }
-      if (ch.yMinOverride === null && ch.yMaxOverride === null) {
-        const pad = (mx - mn) * 0.08;
-        mn -= pad;
-        mx += pad;
-      }
-      const valToY = (v) => plotY + plotH - ((v - mn) / (mx - mn)) * plotH;
+      // One range per side (left / right) built from the traces assigned to it; Y-RANGE overrides apply per side
+      const rangeFor = (side) => {
+        const trs = allTr.filter((c) => axisOf(c) === side);
+        if (!trs.length) return null;
+        const oMin = trs.find((c) => c.yMinOverride !== null);
+        const oMax = trs.find((c) => c.yMaxOverride !== null);
+        let mn = Infinity, mx = -Infinity;
+        for (const c of trs) {
+          const gs = getWindowStats(c, winStart, winEnd);
+          const lo = gs.min !== null ? gs.min : c.min, hi = gs.max !== null ? gs.max : c.max;
+          if (Number.isFinite(lo)) mn = Math.min(mn, lo);
+          if (Number.isFinite(hi)) mx = Math.max(mx, hi);
+        }
+        if (oMin) mn = oMin.yMinOverride;
+        if (oMax) mx = oMax.yMaxOverride;
+        if (!Number.isFinite(mn) || !Number.isFinite(mx)) { mn = 0; mx = 1; }
+        if (Math.abs(mx - mn) < 1e-6) { mn -= 1; mx += 1; }
+        if (!oMin && !oMax) {
+          const pad = (mx - mn) * 0.08;
+          mn -= pad;
+          mx += pad;
+        }
+        return { mn, mx, color: trs[0].color, toY: (v) => plotY + plotH - ((v - mn) / (mx - mn)) * plotH };
+      };
+      const axL = rangeFor('L'), axR = rangeFor('R');
+      const gridAx = axL || axR;
+      const valToY = gridAx.toY;
+      const valToYFor = (c) => (axisOf(c) === 'R' ? axR : axL).toY;
 
-      // Horizontal Gridlines & Y-Axis Ticks
+      // Horizontal Gridlines & Y-Axis Ticks (gridlines follow the left axis, or the right if that is all there is)
       ctx.font = `500 ${Math.round(9.5 * scale)}px ${MONO_FONT}`;
-      ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      const yStep = niceStep(mx - mn, Math.max(3, Math.floor(plotH / (34 * scale))));
-      const yStart = Math.ceil(mn / yStep) * yStep;
-      for (let yv = yStart; yv <= mx + 1e-9; yv += yStep) {
-        const py = Math.round(valToY(yv)) + 0.5;
-        if (py < plotY - 1 || py > plotY + plotH + 1) continue;
-        ctx.fillStyle = C.grid;
-        ctx.fillRect(plotX, py, plotW, 1);
-        ctx.fillStyle = C.muted;
-        const lbl = yv.toFixed(2);
-        ctx.fillText(lbl, plotX - 6 * scale, py);
-      }
+      const drawTicks = (ax, side, grid) => {
+        const yStep = niceStep(ax.mx - ax.mn, Math.max(3, Math.floor(plotH / (34 * scale))));
+        const yStart = Math.ceil(ax.mn / yStep) * yStep;
+        ctx.textAlign = side === 'R' ? 'left' : 'right';
+        for (let yv = yStart; yv <= ax.mx + 1e-9; yv += yStep) {
+          const py = Math.round(ax.toY(yv)) + 0.5;
+          if (py < plotY - 1 || py > plotY + plotH + 1) continue;
+          if (grid) { ctx.fillStyle = C.grid; ctx.fillRect(plotX, py, plotW, 1); }
+          ctx.fillStyle = (axL && axR && ax.color) ? ax.color : C.muted;
+          ctx.fillText(yv.toFixed(2), side === 'R' ? plotX + plotW + 6 * scale : plotX - 6 * scale, py);
+        }
+      };
+      if (axL) drawTicks(axL, 'L', gridAx === axL);
+      if (axR) drawTicks(axR, 'R', gridAx === axR);
 
       // Vertical Gridlines & X-Axis Relative Time Labels
       const relMin = winStart - state.tZero;
@@ -4696,7 +4713,7 @@
         ctx.fillText('T=0', t0x, plotY + th / 2 + 0.5);
       }
 
-      const strokeTrace = (src, values, style, lw, color) => {
+      const strokeTrace = (src, values, style, lw, color, yf = valToY) => {
         const times = src.rawTimes;
         const n = times.length;
         if (n === 0) return;
@@ -4719,7 +4736,7 @@
             const v = values[i];
             if (Number.isNaN(v)) { started = false; continue; }
             const px = tToX(times[i] + src.offset);
-            const py = valToY(v);
+            const py = yf(v);
             if (!started) {
               ctx.moveTo(px, py);
               started = true;
@@ -4743,9 +4760,9 @@
             }
             if (bMin <= bMax) {
               const px = tToX(times[i] + src.offset);
-              if (!started) { ctx.moveTo(px, valToY(bMin)); started = true; }
-              else ctx.lineTo(px, valToY(bMin));
-              ctx.lineTo(px, valToY(bMax));
+              if (!started) { ctx.moveTo(px, yf(bMin)); started = true; }
+              else ctx.lineTo(px, yf(bMin));
+              ctx.lineTo(px, yf(bMax));
             } else {
               started = false;
             }
@@ -4761,15 +4778,15 @@
         if (state.showRaw) {
           const spec = getChannelActiveSpec(ch);
           if (spec && (spec.despike || spec.filterType !== 'NONE')) {
-            strokeTrace(src, ch.rawValues, 'DOT', Math.max(1, 1 * scale), C.rawTrace);
+            strokeTrace(src, ch.rawValues, 'DOT', Math.max(1, 1 * scale), C.rawTrace, valToYFor(ch));
           }
         }
         // Primary filtered/raw trace
         const lw = Math.max(1, (ch.lineWidth || 2) * 0.85 * scale);
-        strokeTrace(src, ch.processed, ch.lineStyle, lw, ch.color || C.ink);
+        strokeTrace(src, ch.processed, ch.lineStyle, lw, ch.color || C.ink, valToYFor(ch));
       }
       guests.forEach((g, gi) => {
-        strokeTrace(getSource(g.sourceId), g.processed, g.lineStyle, Math.max(1, (g.lineWidth || 2) * 0.85 * scale), g.color || TRACE_COLORS[gi % TRACE_COLORS.length]);
+        strokeTrace(getSource(g.sourceId), g.processed, g.lineStyle, Math.max(1, (g.lineWidth || 2) * 0.85 * scale), g.color || TRACE_COLORS[gi % TRACE_COLORS.length], valToYFor(g));
       });
       if (guests.length) {
         ctx.font = `700 ${Math.round(9 * scale)}px ${MONO_FONT}`;
@@ -4781,7 +4798,7 @@
           ctx.fillStyle = c.color || (ci === 0 ? C.ink : TRACE_COLORS[(ci - 1) % TRACE_COLORS.length]);
           ctx.fillRect(lx, ly - 4 * scale, 8 * scale, 8 * scale);
           ctx.fillStyle = C.ink;
-          ctx.fillText(c.name + (c.unit ? ` [${c.unit}]` : ''), lx + 12 * scale, ly);
+          ctx.fillText(c.name + (c.unit ? ` [${c.unit}]` : '') + (hasRight ? (axisOf(c) === 'R' ? '  R' : '  L') : ''), lx + 12 * scale, ly);
           ly += 12 * scale;
         });
       }
@@ -4814,7 +4831,7 @@
           const hv = getChannelVal(c, hoverTime);
           if (hv === null) return;
           ctx.fillStyle = c.color || (ci === 0 ? C.ink : TRACE_COLORS[(ci - 1) % TRACE_COLORS.length]);
-          ctx.fillRect(hx - 3, valToY(hv) - 3, 6, 6);
+          ctx.fillRect(hx - 3, valToYFor(c)(hv) - 3, 6, 6);
         });
       }
 
@@ -4826,7 +4843,7 @@
 
         const pv = getChannelVal(ch, playhead);
         if (pv !== null) {
-          const py = valToY(pv);
+          const py = valToYFor(ch)(pv);
           const sz = Math.round(3.5 * scale);
           ctx.fillStyle = C.bg;
           ctx.fillRect(px - sz - 1, py - sz - 1, (sz + 1) * 2, (sz + 1) * 2);
@@ -5485,6 +5502,12 @@
               </div>
               <button type="button" data-color-auto class="btn drawer-btn" style="padding: 0 7px;">AUTO</button>
             </div>`;
+          const axisHtml = `<div class="drawer-row">
+              <span class="drawer-label" style="width: 48px;">Y-AXIS</span>
+              <div class="grid-2" style="flex: 1;">
+                ${[['L', 'LEFT'], ['R', 'RIGHT']].map(([k, lbl]) => `<button type="button" data-axis="${k}" class="btn drawer-btn${(ch.axis === 'R' ? 'R' : 'L') === k ? ' active' : ''}">${lbl}</button>`).join('')}
+              </div>
+            </div>`;
           drawer.innerHTML = `
             <div class="drawer-meta-line" title="${escHtml((src?.name || '') + ' · ' + ch.rawName)}">
               ${escHtml(src ? src.name : 'SOURCE')} · ${escHtml(ch.rawName)}
@@ -5524,6 +5547,7 @@
 
             ${colorHtml}
             ${mergeHtml}
+            ${axisHtml}
 
             <div class="drawer-row">
               <span class="drawer-label" style="width: 48px;">FILTER</span>
@@ -5616,6 +5640,11 @@
             renderChannelsSection();
             renderAllCanvases();
           });
+          drawer.querySelectorAll('[data-axis]').forEach((b) => b.addEventListener('click', () => {
+            ch.axis = b.dataset.axis;
+            renderChannelsSection();
+            renderAllCanvases();
+          }));
           const mergeSel = drawer.querySelector('[data-field="merge-sel"]');
           if (mergeSel) mergeSel.addEventListener('change', () => {
             ch.mergedInto = mergeSel.value || null;
@@ -6740,6 +6769,7 @@
           yMinOverride: c.yMinOverride,
           yMaxOverride: c.yMaxOverride,
           color: c.color || null,
+          axis: c.axis === 'R' ? 'R' : 'L',
           mergedInto: c.mergedInto || null,
           visible: c.visible,
           listHidden: !!c.listHidden,
@@ -6868,6 +6898,7 @@
         ch.listHidden = !!sc.listHidden;
         ch.color = (typeof sc.color === 'string' && /^#[0-9a-f]{6}$/i.test(sc.color)) ? sc.color : null;
         ch.mergedInto = typeof sc.mergedInto === 'string' ? sc.mergedInto : null;
+        ch.axis = sc.axis === 'R' ? 'R' : 'L';
         const r1 = okRect(sc.rect), r2 = okRect(sc.rectNum);
         if (r1) ch.rect = r1; else if (ch.visible) needsTile = true;
         if (r2) ch.rectNum = r2; else if (ch.visible && ch.viewMode === 'BOTH') needsTile = true;
