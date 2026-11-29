@@ -1311,6 +1311,7 @@
         <!-- Clean Mode Hover Exit Bar -->
         <div id="clean-hover-bar" class="clean-hover-bar hidden">
           <button id="btn-clean-play" class="btn btn-inv" style="height: 26px;">PLAY</button>
+          <button id="btn-clean-video" class="btn btn-inv" style="height: 26px;" title="Export video playback">EXPORT VIDEO</button>
           <button id="btn-clean-exit" class="btn btn-inv" style="height: 26px;">EXIT CLEAN (ESC)</button>
         </div>
       </main>
@@ -1488,6 +1489,20 @@
             <button data-vid-theme="light" class="vid-theme-btn btn modal-field-btn">LIGHT</button>
           </div>
         </div>
+        <div class="modal-field">
+          <span class="drawer-label">FORMAT</span>
+          <div class="grid-2">
+            <button data-vid-fmt="mp4" id="vid-fmt-mp4" class="vid-fmt-btn btn modal-field-btn">MP4</button>
+            <button data-vid-fmt="webm" class="vid-fmt-btn btn modal-field-btn">WEBM</button>
+          </div>
+        </div>
+        <div id="vid-audio-field" class="modal-field">
+          <span class="drawer-label">AUDIO</span>
+          <div class="grid-2">
+            <button data-vid-audio="1" class="vid-audio-btn btn modal-field-btn">INCLUDE VIDEO AUDIO</button>
+            <button data-vid-audio="0" class="vid-audio-btn btn modal-field-btn">SILENT</button>
+          </div>
+        </div>
         <div id="vid-summary" class="modal-summary">WINDOW 22.00S @ 1.0X = 22.0S VIDEO</div>
         <button id="btn-start-record" class="btn btn-inv" style="height: 34px; width: 100%; font-size: 11px;">RECORD &amp; DOWNLOAD</button>
       </div>
@@ -1614,6 +1629,8 @@
         fps: 30,
         speed: 1.0,
         theme: 'current',
+        audio: true,
+        format: null,        // 'mp4' | 'webm' (chosen on first open: MP4 when the browser can record it)
         recording: false,
         cancelled: false,
         recorder: null,
@@ -5408,7 +5425,7 @@
       const vid = document.getElementById('synced-video-el');
       if (!vid || !state.video.url || !state.video.ready || vid.readyState < 1) return;
 
-      vid.muted = state.video.muted;
+      vid.muted = state.video.muted && !state.recordingAudio;
       const t = overrideT !== null ? overrideT : state.playhead;
       const spd = overrideSpeed !== null ? overrideSpeed : state.speed;
       const playing = overridePlaying !== null ? overridePlaying : state.isPlaying;
@@ -6660,6 +6677,12 @@
       document.querySelectorAll('.vid-fps-btn').forEach((b) => b.classList.toggle('active', parseInt(b.dataset.vidFps, 10) === ve.fps));
       document.querySelectorAll('.vid-speed-btn').forEach((b) => b.classList.toggle('active', Math.abs(parseFloat(b.dataset.vidSpeed) - ve.speed) < 1e-4));
       document.querySelectorAll('.vid-theme-btn').forEach((b) => b.classList.toggle('active', b.dataset.vidTheme === ve.theme));
+      const mp4Ok = canRecordMp4();
+      if (!ve.format) ve.format = mp4Ok ? 'mp4' : 'webm';
+      document.getElementById('vid-fmt-mp4').textContent = mp4Ok ? 'MP4' : 'MP4 (UNSUPPORTED HERE)';
+      document.querySelectorAll('.vid-fmt-btn').forEach((b) => b.classList.toggle('active', b.dataset.vidFmt === ve.format));
+      document.querySelectorAll('.vid-audio-btn').forEach((b) => b.classList.toggle('active', (b.dataset.vidAudio === '1') === !!ve.audio));
+      document.getElementById('vid-audio-field').classList.toggle('hidden', !state.video.url);
 
       const g = getExportGeometry(ve.width);
       const winDur = Math.max(0.1, state.winEnd - state.winStart);
@@ -6668,19 +6691,48 @@
         `${g.outW}×${g.outH} · WINDOW ${winDur.toFixed(2)}S @ ${ve.speed.toFixed(2)}X = ${outDur.toFixed(1)}S VIDEO`;
     }
 
-    function pickBestVideoMime() {
-      const list = [
-        { mime: 'video/webm;codecs=vp9', ext: 'webm' },
-        { mime: 'video/mp4;codecs=avc1', ext: 'mp4' },
-        { mime: 'video/mp4', ext: 'mp4' },
-        { mime: 'video/webm;codecs=vp8', ext: 'webm' },
-        { mime: 'video/webm', ext: 'webm' },
-      ];
+    const MP4_MIMES = [
+      'video/mp4;codecs=avc1.640028,mp4a.40.2',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1',
+      'video/mp4',
+    ];
+    const WEBM_MIMES = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm'];
+
+    function canRecordMp4() {
+      return typeof MediaRecorder !== 'undefined' && MP4_MIMES.some((m) => MediaRecorder.isTypeSupported(m));
+    }
+
+    // Picks a recorder format for the requested container ('mp4' | 'webm'), falling back to the other if unsupported
+    function pickBestVideoMime(format = state.videoExport.format) {
       if (typeof MediaRecorder === 'undefined') return null;
-      for (const item of list) {
-        if (MediaRecorder.isTypeSupported(item.mime)) return item;
+      const order = format === 'mp4' ? [['mp4', MP4_MIMES], ['webm', WEBM_MIMES]] : [['webm', WEBM_MIMES], ['mp4', MP4_MIMES]];
+      for (const [ext, mimes] of order) {
+        const mime = mimes.find((m) => MediaRecorder.isTypeSupported(m));
+        if (mime) return { mime, ext };
       }
       return { mime: '', ext: 'webm' };
+    }
+
+    // Routes the video element's audio into a recordable stream (and still to the speakers when not recording)
+    function getRecordingAudio() {
+      const vid = document.getElementById('synced-video-el');
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!vid || !state.video.url || !AC) return null;
+      try {
+        if (!state.audioGraph || state.audioGraph.el !== vid) {
+          const ctx = new AC();
+          const src = ctx.createMediaElementSource(vid);
+          const dest = ctx.createMediaStreamDestination();
+          src.connect(ctx.destination);
+          state.audioGraph = { el: vid, ctx, src, dest };
+        }
+        if (state.audioGraph.ctx.state === 'suspended') state.audioGraph.ctx.resume();
+        return state.audioGraph;
+      } catch (err) {
+        console.error(err);
+        return null;
+      }
     }
 
     // Warm the video up at the start point (seek, decode a moment, seek back) so it is already running when recording begins
@@ -6715,6 +6767,7 @@
       const ve = state.videoExport;
       const mimeInfo = pickBestVideoMime();
       if (!mimeInfo) { showToast('MEDIARECORDER NOT SUPPORTED'); return; }
+      if (ve.format === 'mp4' && mimeInfo.ext !== 'mp4') showToast('MP4 NOT SUPPORTED IN THIS BROWSER — SAVING AS WEBM');
 
       const useLight = ve.theme === 'light' ? true : ve.theme === 'dark' ? false : state.lightTheme;
       const geo = getExportGeometry(ve.width);   // width field = long side
@@ -6739,9 +6792,29 @@
       frame(winStart);
 
       const stream = off.captureStream(ve.fps);
+      let audioG = null;
+      if (ve.audio && state.video.url) {
+        audioG = getRecordingAudio();
+        if (audioG) {
+          try { audioG.src.disconnect(audioG.ctx.destination); } catch (_) {}   // record only: no speaker playback during export
+          audioG.src.connect(audioG.dest);
+          state.recordingAudio = true;
+        } else {
+          showToast('AUDIO CAPTURE NOT AVAILABLE — EXPORTING SILENT');
+        }
+      }
+      const restoreAudio = () => {
+        state.recordingAudio = false;
+        if (!audioG) return;
+        try { audioG.src.disconnect(audioG.dest); } catch (_) {}
+        try { audioG.src.connect(audioG.ctx.destination); } catch (_) {}
+      };
+      const recStream = audioG
+        ? new MediaStream([...stream.getVideoTracks(), ...audioG.dest.stream.getAudioTracks()])
+        : stream;
       const opts = mimeInfo.mime ? { mimeType: mimeInfo.mime, videoBitsPerSecond: 8_000_000 } : { videoBitsPerSecond: 8_000_000 };
       let recorder;
-      try { recorder = new MediaRecorder(stream, opts); } catch (_) { recorder = new MediaRecorder(stream); }
+      try { recorder = new MediaRecorder(recStream, opts); } catch (_) { recorder = new MediaRecorder(recStream); }
 
       ve.recording = true;
       ve.cancelled = false;
@@ -6752,6 +6825,7 @@
       recorder.onstop = () => {
         ve.recording = false;
         if (ve.rafId) cancelAnimationFrame(ve.rafId);
+        restoreAudio();
         syncVideo(true, state.playhead, state.speed, false);
         stream.getTracks().forEach((tr) => tr.stop());
 
@@ -6776,7 +6850,7 @@
       document.getElementById('vid-progress-pane').classList.remove('hidden');
       document.getElementById('vid-progress-lbl').textContent = 'PREPARING VIDEO…';
       await primeVideoForRecording(winStart, ve.speed);
-      if (!ve.recording) { stream.getTracks().forEach((tr) => tr.stop()); return; }
+      if (!ve.recording) { restoreAudio(); stream.getTracks().forEach((tr) => tr.stop()); return; }
 
       recorder.start(250);
       const startPerf = performance.now();
@@ -7412,6 +7486,7 @@
       document.getElementById('btn-clean').addEventListener('click', toggleCleanMode);
       document.getElementById('btn-fullscreen').addEventListener('click', toggleFullscreen);
       document.getElementById('btn-clean-play').addEventListener('click', togglePlay);
+      document.getElementById('btn-clean-video').addEventListener('click', openVideoModal);
       document.getElementById('btn-clean-exit').addEventListener('click', () => {
         state.cleanMode = false;
         updateTopBarUI();
@@ -7622,6 +7697,18 @@
       document.querySelectorAll('.vid-theme-btn').forEach((b) => {
         b.addEventListener('click', () => {
           state.videoExport.theme = b.dataset.vidTheme;
+          updateVideoModalUI();
+        });
+      });
+      document.querySelectorAll('.vid-fmt-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.videoExport.format = b.dataset.vidFmt;
+          updateVideoModalUI();
+        });
+      });
+      document.querySelectorAll('.vid-audio-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.videoExport.audio = b.dataset.vidAudio === '1';
           updateVideoModalUI();
         });
       });
