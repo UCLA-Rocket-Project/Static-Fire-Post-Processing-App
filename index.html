@@ -5404,7 +5404,7 @@
     /* =========================================================================
      * 10. SYNCHRONIZED VIDEO CONTROLLER
      * ========================================================================= */
-    function syncVideo(forceSeek = false, overrideT = null, overrideSpeed = null, overridePlaying = null) {
+    function syncVideo(forceSeek = false, overrideT = null, overrideSpeed = null, overridePlaying = null, driftTol = 0.14) {
       const vid = document.getElementById('synced-video-el');
       if (!vid || !state.video.url || !state.video.ready || vid.readyState < 1) return;
 
@@ -5430,7 +5430,8 @@
         if (Math.abs(vid.playbackRate - rate) > 0.01) {
           try { vid.playbackRate = rate; } catch (_) {}
         }
-        if (forceSeek || Math.abs(vid.currentTime - clamped) > 0.14) {
+        // While recording (wide tolerance) never re-seek a video that is still seeking: constant re-seeks keep the picture frozen
+        if (forceSeek || (Math.abs(vid.currentTime - clamped) > driftTol && (driftTol <= 0.14 || !vid.seeking))) {
           vid.currentTime = clamped;
         }
         if (vid.paused && clamped < rng.b - 0.02) {
@@ -6682,7 +6683,35 @@
       return { mime: '', ext: 'webm' };
     }
 
-    function startVideoRecording() {
+    // Warm the video up at the start point (seek, decode a moment, seek back) so it is already running when recording begins
+    function primeVideoForRecording(t0, speed) {
+      const vid = document.getElementById('synced-video-el');
+      if (!vid || !state.video.url || !state.video.ready || vid.readyState < 1) return Promise.resolve();
+      const rng = getVideoRange();
+      const target = t0 - state.video.offset;
+      if (target < rng.a - 1e-3 || target > rng.b + 1e-3) return Promise.resolve();
+      const clamped = clamp(target, rng.a, rng.b);
+      const waitFor = (evName, ms) => new Promise((res) => {
+        let tm;
+        const f = () => { clearTimeout(tm); vid.removeEventListener(evName, f); res(); };
+        tm = setTimeout(f, ms);
+        vid.addEventListener(evName, f);
+      });
+      return (async () => {
+        vid.pause();
+        try { vid.playbackRate = clamp(speed, 0.0625, 5.0); } catch (_) {}
+        vid.currentTime = clamped;
+        await waitFor('seeked', 3000);
+        vid.play().catch(() => {});
+        await waitFor('playing', 3000);
+        await new Promise((r) => setTimeout(r, 250));
+        vid.pause();
+        vid.currentTime = clamped;
+        await waitFor('seeked', 3000);
+      })();
+    }
+
+    async function startVideoRecording() {
       const ve = state.videoExport;
       const mimeInfo = pickBestVideoMime();
       if (!mimeInfo) { showToast('MEDIARECORDER NOT SUPPORTED'); return; }
@@ -6745,6 +6774,9 @@
 
       document.getElementById('vid-setup-pane').classList.add('hidden');
       document.getElementById('vid-progress-pane').classList.remove('hidden');
+      document.getElementById('vid-progress-lbl').textContent = 'PREPARING VIDEO…';
+      await primeVideoForRecording(winStart, ve.speed);
+      if (!ve.recording) { stream.getTracks().forEach((tr) => tr.stop()); return; }
 
       recorder.start(250);
       const startPerf = performance.now();
@@ -6756,7 +6788,7 @@
         const simT = Math.min(winEnd, winStart + elapsed * ve.speed);
         const pct = clamp((elapsed / totalSec) * 100, 0, 100);
 
-        syncVideo(false, simT, ve.speed, true);
+        syncVideo(false, simT, ve.speed, true, 0.6);
         frame(simT);
 
         document.getElementById('vid-progress-fill').style.width = `${pct.toFixed(1)}%`;
